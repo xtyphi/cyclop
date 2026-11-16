@@ -180,3 +180,14 @@
 "Sections" = "Sections";
 "Output" = "Output";
 "CBR" = "CBR";
+"5 h" = "5 h";
+"Credits" = "Credits";
+"renews in %d d" = "renews in %d d";
+"%d m" = "%d m";
+"%d h" = "%d h";
+"%d h %d m" = "%d h %d m";
+"%d d" = "%d d";
+"%d d %d h" = "%d d %d h";
+"Command Code is not installed" = "Command Code is not installed";
+"Sign in again: run cmd login" = "Sign in again: run cmd login";
+"Command Code did not answer" = "Command Code did not answer";

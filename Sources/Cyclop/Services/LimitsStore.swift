@@ -38,10 +38,14 @@ final class LimitsStore: ObservableObject {
         var plan: String?
         var updatedAt: Date?
         var failure: String?
+        /// Credit balance for services that bill in money (Command Code).
+        var balance: String?
+        var renews: Date?
     }
 
     @Published private(set) var claude = Snapshot()
     @Published private(set) var codex = Snapshot()
+    @Published private(set) var commandCode = Snapshot()
     @Published private(set) var isLoadingCodex = false
     @Published private(set) var now = Date()
 
@@ -53,6 +57,8 @@ final class LimitsStore: ObservableObject {
     private var codexProcess: Process?
     private var codexBuffer = Data()
     private var codexFetchedAt: Date?
+    private var commandCodeLoading = false
+    private var commandCodeFetchedAt: Date?
 
     /// The two Claude sources, kept apart and combined into `claude`.
     private var claudeFromAPI = Snapshot()
@@ -103,6 +109,7 @@ final class LimitsStore: ObservableObject {
         if now >= claudeNextAttempt { fetchClaude() }
         let stale = codexFetchedAt.map { now.timeIntervalSince($0) >= refreshInterval - 1 } ?? true
         if force || stale { fetchCodex() }
+        if commandCodeFetchedAt.map({ now.timeIntervalSince($0) >= claudeInterval }) ?? true { fetchCommandCode() }
     }
 
     // MARK: - Claude
@@ -302,13 +309,120 @@ final class LimitsStore: ObservableObject {
 
     /// ISO 8601 with microseconds, which `ISO8601DateFormatter` will not take:
     /// the fraction is dropped, a second is precise enough for a countdown.
-    private static func date(_ value: Any?) -> Date? {
+    private nonisolated static func date(_ value: Any?) -> Date? {
         guard var text = value as? String else { return nil }
         if let dot = text.firstIndex(of: "."),
            let zone = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
             text.removeSubrange(dot..<zone)
         }
         return ISO8601DateFormatter().date(from: text)
+    }
+
+    /// "prolite" -> "Pro Lite", "plus" -> "Plus".
+    private static func planName(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let known = ["prolite": "Pro Lite", "pro": "Pro", "plus": "Plus", "free": "Free",
+                     "team": "Team", "business": "Business", "enterprise": "Enterprise", "edu": "Edu"]
+        return known[raw.lowercased()] ?? raw.capitalized
+    }
+
+    // MARK: - Command Code
+
+    /// `api.commandcode.ai/alpha/billing/*` with the key `cmd login` keeps in
+    /// `~/.commandcode/auth.json` — the same calls the CLI's `/usage` makes.
+    /// The key is only read here and never leaves the request header.
+    private func fetchCommandCode() {
+        guard !commandCodeLoading else { return }
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".commandcode/auth.json")
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            commandCode = Snapshot(failure: localized("Command Code is not installed"))
+            commandCodeFetchedAt = Date()
+            return
+        }
+        commandCodeLoading = true
+        commandCodeFetchedAt = Date()
+        Task { [session] in
+            let snapshot = await Self.requestCommandCode(session: session, file: file)
+            self.commandCodeLoading = false
+            // A failure keeps the last good numbers and only adds the message.
+            if let failure = snapshot.failure, self.commandCode.updatedAt != nil {
+                self.commandCode.failure = failure
+            } else {
+                self.commandCode = snapshot
+            }
+        }
+    }
+
+    private nonisolated static func requestCommandCode(session: URLSession, file: URL) async -> Snapshot {
+        guard let data = try? Data(contentsOf: file),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let key = root["apiKey"] as? String, !key.isEmpty
+        else { return Snapshot(failure: localized("Sign in again: run cmd login")) }
+
+        func get(_ path: String) async -> (Int, [String: Any])? {
+            var request = URLRequest(url: URL(string: "https://api.commandcode.ai" + path)!)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue("Cyclop", forHTTPHeaderField: "User-Agent")
+            guard let (body, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse
+            else { return nil }
+            return (http.statusCode, (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:])
+        }
+        guard let (status, credits) = await get("/alpha/billing/credits") else {
+            return Snapshot(failure: localized("Command Code did not answer"))
+        }
+        if status == 401 || status == 403 { return Snapshot(failure: localized("Sign in again: run cmd login")) }
+        guard status == 200 else { return Snapshot(failure: localized("Command Code did not answer")) }
+
+        let c = credits["credits"] as? [String: Any] ?? [:]
+        let money = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+            .reduce(0.0) { $0 + ((c[$1] as? NSNumber)?.doubleValue ?? 0) }
+        var snapshot = Snapshot(updatedAt: Date())
+        snapshot.balance = String(format: "$%.2f", money)
+
+        // Rolling windows, when the plan has them. The key names are the CLI's
+        // (`fiveHour`, `weekly`); the value shape is read leniently.
+        if let limits = c["windowLimits"] as? [String: Any] {
+            func window(_ item: Any?) -> Window? {
+                guard let item = item as? [String: Any] else { return nil }
+                func number(_ keys: [String]) -> Double? {
+                    keys.compactMap { (item[$0] as? NSNumber)?.doubleValue }.first
+                }
+                var used = number(["usedPercent", "percent", "utilization", "usagePercent"])
+                if used == nil, let spent = number(["used", "usedCredits"]),
+                   let cap = number(["limit", "cap", "total"]), cap > 0 {
+                    used = spent / cap * 100
+                }
+                guard let used else { return nil }
+                var reset: Date?
+                for key in ["resetsAt", "resetAt", "reset", "resetsAtMs"] {
+                    if let n = (item[key] as? NSNumber)?.doubleValue {
+                        reset = Date(timeIntervalSince1970: n > 1e11 ? n / 1000 : n)
+                    } else if let text = item[key] as? String {
+                        reset = date(text)
+                    }
+                    if reset != nil { break }
+                }
+                return Window(usedPercent: used, resetsAt: reset)
+            }
+            snapshot.session = window(limits["fiveHour"])
+            snapshot.week = window(limits["weekly"])
+        }
+
+        if let (code, sub) = await get("/alpha/billing/subscriptions"), code == 200,
+           let data = sub["data"] as? [String: Any] {
+            snapshot.plan = planLabel(data["planId"] as? String)
+            snapshot.renews = (data["currentPeriodEnd"] as? String).flatMap(date)
+        }
+        return snapshot
+    }
+
+    private nonisolated static func planLabel(_ id: String?) -> String? {
+        guard let id = id?.lowercased() else { return nil }
+        let names = ["individual-go": "Go", "individual-goat": "GOAT", "individual-pro": "Pro",
+                     "individual-max": "Max", "individual-ultra": "Ultra",
+                     "individual-provider": "Provider", "teams-pro": "Team Pro"]
+        return names.first(where: { id.hasPrefix($0.key) })?.value
     }
 
     // MARK: - Codex
@@ -413,17 +527,24 @@ final class LimitsStore: ObservableObject {
             }
             let result = message["result"] as? [String: Any] ?? [:]
             let limits = result["rateLimits"] as? [String: Any] ?? [:]
-            func window(_ key: String) -> Window? {
+            // Which window is which comes from its length, not its position:
+            // some plans report only the weekly window as "primary".
+            var session: Window?
+            var week: Window?
+            for key in ["primary", "secondary"] {
                 guard let item = limits[key] as? [String: Any],
                       let used = (item["usedPercent"] as? NSNumber)?.doubleValue
-                else { return nil }
+                else { continue }
                 let reset = (item["resetsAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
-                return Window(usedPercent: used, resetsAt: reset)
+                let window = Window(usedPercent: used, resetsAt: reset)
+                let minutes = (item["windowDurationMins"] as? NSNumber)?.intValue
+                    ?? (key == "primary" ? 300 : 10080)
+                if minutes >= 24 * 60 { week = week ?? window } else { session = session ?? window }
             }
             codex = Snapshot(
-                session: window("primary"),
-                week: window("secondary"),
-                plan: (limits["planType"] as? String)?.capitalized,
+                session: session,
+                week: week,
+                plan: Self.planName(limits["planType"] as? String),
                 updatedAt: Date()
             )
             codexFetchedAt = Date()
