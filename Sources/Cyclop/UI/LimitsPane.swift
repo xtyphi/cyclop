@@ -120,14 +120,16 @@ struct LimitsPane: View {
     }
 
     private func balanceRow(_ balance: String, renews: Date?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(localized("Credits"))
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(Theme.tertiary)
-            Spacer(minLength: 2)
-            Text(balance)
-                .font(.system(size: Theme.footnote, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.white)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(localized("Credits"))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Theme.tertiary)
+                Spacer(minLength: 2)
+                Text(balance)
+                    .font(.system(size: Theme.footnote, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+            }
             if let renews {
                 let days = max(0, Int((renews.timeIntervalSince(limits.now) / 86_400).rounded(.up)))
                 Text(localized("renews in %d d", days))
