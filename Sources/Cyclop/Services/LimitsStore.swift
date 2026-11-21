@@ -382,7 +382,7 @@ final class LimitsStore: ObservableObject {
 
         // Rolling windows, when the plan has them. The key names are the CLI's
         // (`fiveHour`, `weekly`); the value shape is read leniently.
-        if let limits = c["windowLimits"] as? [String: Any] {
+        if let limits = (credits["windowLimits"] ?? c["windowLimits"]) as? [String: Any] {
             func window(_ item: Any?) -> Window? {
                 guard let item = item as? [String: Any] else { return nil }
                 func number(_ keys: [String]) -> Double? {
