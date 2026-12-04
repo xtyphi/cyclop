@@ -190,3 +190,6 @@
 "Command Code is not installed" = "Command Code не установлен";
 "Sign in again: run cmd login" = "Войдите заново: cmd login в Терминале";
 "Command Code did not answer" = "Command Code не ответил";
+"Antigravity CLI not found" = "Antigravity CLI не найден";
+"Antigravity did not answer, check agy in Terminal" = "Antigravity не ответил, проверьте agy в терминале";
+"Update Antigravity CLI: run agy update" = "Обновите Antigravity CLI: agy update";

@@ -60,6 +60,7 @@ final class PanelState: ObservableObject {
         switch vm.tab {
         case .teleprompter: return geometry.tallExpandedSize
         case .media: return geometry.mediaExpandedSize
+        case .limits: return geometry.limitsExpandedSize
         case .clipboard: return geometry.clipboardExpandedSize
         default: return geometry.expandedSize
         }

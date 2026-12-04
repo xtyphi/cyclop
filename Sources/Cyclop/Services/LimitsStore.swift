@@ -1,6 +1,7 @@
 import Foundation
 
-/// What is left of the Claude and Codex subscription limits.
+/// What is left of the subscription limits: Claude, Codex, Command Code and
+/// Antigravity.
 ///
 /// - Claude: `GET api.anthropic.com/api/oauth/usage`, the endpoint behind
 ///   Claude Code's `/usage`, authorised with the token Claude Code keeps in the
@@ -13,6 +14,9 @@ import Foundation
 ///   source for when the endpoint is unavailable; the newer of the two wins.
 /// - Codex: `codex app-server` answers `account/rateLimits/read` over JSON-RPC
 ///   on stdin/stdout — the same call Codex's own `/status` makes.
+/// - Antigravity: `agy -p /usage --output-format json`, the CLI's own quota
+///   screen. It answers without starting a conversation or spending tokens,
+///   and Cyclop never touches the Google sign-in.
 ///
 /// Nothing runs while the tab is not on screen: the store refreshes when the
 /// tab is opened and once a minute while it stays open.
@@ -43,6 +47,17 @@ final class LimitsStore: ObservableObject {
         var renews: Date?
     }
 
+    /// Antigravity keeps two pools, each with its own 5-hour and weekly window:
+    /// Gemini models, and the Claude and GPT models it resells.
+    struct Pools: Equatable {
+        var gemini = Snapshot()
+        var thirdParty = Snapshot()
+        var updatedAt: Date?
+        var failure: String?
+    }
+
+    @Published private(set) var antigravity = Pools()
+    @Published private(set) var isLoadingAntigravity = false
     @Published private(set) var claude = Snapshot()
     @Published private(set) var codex = Snapshot()
     @Published private(set) var commandCode = Snapshot()
@@ -59,6 +74,7 @@ final class LimitsStore: ObservableObject {
     private var codexFetchedAt: Date?
     private var commandCodeLoading = false
     private var commandCodeFetchedAt: Date?
+    private var antigravityNextAttempt = Date.distantPast
 
     /// The two Claude sources, kept apart and combined into `claude`.
     private var claudeFromAPI = Snapshot()
@@ -69,6 +85,10 @@ final class LimitsStore: ObservableObject {
 
     private let refreshInterval: TimeInterval = 60
     private let claudeInterval: TimeInterval = 5 * 60
+    private let antigravityInterval: TimeInterval = 5 * 60
+    /// After a failure the next try is far off: a signed-out CLI must not be
+    /// started again every few minutes.
+    private let antigravityRetry: TimeInterval = 30 * 60
     private let codexTimeout: Duration = .seconds(20)
 
     private let session: URLSession = {
@@ -110,6 +130,7 @@ final class LimitsStore: ObservableObject {
         let stale = codexFetchedAt.map { now.timeIntervalSince($0) >= refreshInterval - 1 } ?? true
         if force || stale { fetchCodex() }
         if commandCodeFetchedAt.map({ now.timeIntervalSince($0) >= claudeInterval }) ?? true { fetchCommandCode() }
+        if now >= antigravityNextAttempt { fetchAntigravity() }
     }
 
     // MARK: - Claude
@@ -423,6 +444,120 @@ final class LimitsStore: ObservableObject {
                      "individual-max": "Max", "individual-ultra": "Ultra",
                      "individual-provider": "Provider", "teams-pro": "Team Pro"]
         return names.first(where: { id.hasPrefix($0.key) })?.value
+    }
+
+    // MARK: - Antigravity
+
+    private static let antigravityCandidates: [String] = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return ["/opt/homebrew/bin/agy", "/usr/local/bin/agy", "\(home)/.local/bin/agy"]
+    }()
+
+    private enum AntigravityResult: Sendable {
+        case data(Data)
+        case failed
+    }
+
+    private func fetchAntigravity() {
+        guard !isLoadingAntigravity else { return }
+        guard let path = Self.antigravityCandidates.first(where: FileManager.default.isExecutableFile) else {
+            antigravity = Pools(failure: localized("Antigravity CLI not found"))
+            antigravityNextAttempt = Date().addingTimeInterval(antigravityInterval)
+            return
+        }
+        isLoadingAntigravity = true
+        antigravityNextAttempt = Date().addingTimeInterval(antigravityInterval)
+        let folder = Support.directory("antigravity")
+        Task {
+            let result = await Self.runAntigravityUsage(path: path, folder: folder)
+            self.isLoadingAntigravity = false
+            self.handleAntigravity(result)
+        }
+    }
+
+    private func handleAntigravity(_ result: AntigravityResult) {
+        guard case .data(let data) = result,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            // The last good numbers stay; only the message is added.
+            antigravity.failure = localized("Antigravity did not answer, check agy in Terminal")
+            antigravityNextAttempt = Date().addingTimeInterval(antigravityRetry)
+            return
+        }
+        guard let pools = Self.parseAntigravity(root) else {
+            // An answer without the quota block means this `agy` took
+            // "/usage" for a prompt. Asking again would spend quota, so not
+            // until Cyclop is restarted.
+            antigravity.failure = localized("Update Antigravity CLI: run agy update")
+            antigravityNextAttempt = .distantFuture
+            return
+        }
+        antigravity = pools
+    }
+
+    private static func parseAntigravity(_ root: [String: Any]) -> Pools? {
+        guard let command = root["command"] as? [String: Any],
+              command["name"] as? String == "usage",
+              let data = command["data"] as? [String: Any],
+              let groups = data["groups"] as? [[String: Any]]
+        else { return nil }
+        let updated = Date()
+        var pools = Pools(updatedAt: updated)
+        for bucket in groups.flatMap({ $0["buckets"] as? [[String: Any]] ?? [] }) {
+            guard let id = bucket["id"] as? String,
+                  let remaining = (bucket["remaining_fraction"] as? NSNumber)?.doubleValue
+            else { continue }
+            // An untouched window reports 1970 as its reset: it has none.
+            let reset = (bucket["reset_time"] as? String)
+                .flatMap(date)
+                .flatMap { $0.timeIntervalSince1970 > 86_400 ? $0 : nil }
+            let window = Window(usedPercent: (1 - remaining) * 100, resetsAt: reset)
+            let pool: WritableKeyPath<Pools, Snapshot>
+            if id.hasPrefix("gemini-") { pool = \.gemini }
+            else if id.hasPrefix("3p-") { pool = \.thirdParty }
+            else { continue }
+            if id.hasSuffix("-5h") { pools[keyPath: pool].session = window }
+            if id.hasSuffix("-weekly") { pools[keyPath: pool].week = window }
+            pools[keyPath: pool].updatedAt = updated
+        }
+        guard pools.gemini.updatedAt != nil || pools.thirdParty.updatedAt != nil else { return nil }
+        return pools
+    }
+
+    private nonisolated static func runAntigravityUsage(path: String, folder: URL) async -> AntigravityResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: path)
+                // One log file, overwritten: by default every run leaves a new
+                // one in the CLI's own folder.
+                task.arguments = [
+                    "-p", "/usage", "--output-format", "json", "--print-timeout", "25s",
+                    "--log-file", folder.appendingPathComponent("agy.log").path,
+                ]
+                task.currentDirectoryURL = folder
+                var environment = ProcessInfo.processInfo.environment
+                let extra = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                environment["PATH"] = environment["PATH"].map { "\(extra):\($0)" } ?? extra
+                task.environment = environment
+                let output = Pipe()
+                task.standardOutput = output
+                task.standardInput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                do {
+                    try task.run()
+                } catch {
+                    continuation.resume(returning: .failed)
+                    return
+                }
+                let deadline = DispatchWorkItem { if task.isRunning { task.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 35, execute: deadline)
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                deadline.cancel()
+                continuation.resume(returning: task.terminationStatus == 0 ? .data(data) : .failed)
+            }
+        }
     }
 
     // MARK: - Codex

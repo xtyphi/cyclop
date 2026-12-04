@@ -1,12 +1,22 @@
 import SwiftUI
 
-/// Claude, Codex and Command Code side by side, kept small: one line per
-/// window — name, bar, what is left, when it fills up again. A gauge reads as
-/// fuel: the bar is what remains, not what was spent.
+/// Claude, Codex and Command Code side by side, Antigravity with its two
+/// pools in a band under them. Each window is a name, what is left, when it
+/// fills up again, and a bar under the three. A gauge reads as fuel: the bar
+/// is what remains, not what was spent.
 struct LimitsPane: View {
     @ObservedObject var limits: LimitsStore
 
     var body: some View {
+        VStack(spacing: 8) {
+            subscriptions
+            antigravityCard
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.top, 2)
+    }
+
+    private var subscriptions: some View {
         HStack(alignment: .top, spacing: 8) {
             card(
                 name: "Claude",
@@ -27,34 +37,77 @@ struct LimitsPane: View {
                 note: nil
             )
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(.top, 2)
+        // The three end on one line, as tall as the tallest of them.
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var antigravityCard: some View {
+        let pools = limits.antigravity
+        // Before the first answer the message stands in the body, so the
+        // header only says that one is on the way.
+        let note = pools.updatedAt.map { pools.failure ?? updatedPhrase($0) }
+            ?? (limits.isLoadingAntigravity ? localized("Loading…") : nil)
+        return VStack(alignment: .leading, spacing: 7) {
+            header(name: "Antigravity", chip: nil, note: note)
+            if pools.updatedAt == nil {
+                Text(pools.failure ?? localized("No data yet"))
+                    .font(.system(size: Theme.caption))
+                    .foregroundStyle(Theme.secondary)
+                    .lineLimit(1)
+            } else {
+                HStack(alignment: .top, spacing: 18) {
+                    pool("Gemini", pools.gemini)
+                    pool("Claude + GPT", pools.thirdParty)
+                }
+            }
+        }
+        .modifier(CardSurface())
+    }
+
+    private func pool(_ name: String, _ snapshot: LimitsStore.Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(name)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(Theme.secondary)
+                .lineLimit(1)
+            if let session = snapshot.session {
+                row(label: localized("5 h"), window: session.current(at: limits.now))
+            }
+            if let week = snapshot.week {
+                row(label: localized("Week"), window: week.current(at: limits.now))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func header(name: String, chip: String?, note: String?) -> some View {
+        HStack(spacing: 6) {
+            Text(name)
+                .font(.system(size: Theme.footnote, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            if let chip {
+                Text(chip)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Theme.surfaceHover))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 2)
+            if let note {
+                Text(note)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Theme.tertiary)
+                    .lineLimit(1)
+            }
+        }
     }
 
     private func card(name: String, chip: String?, snapshot: LimitsStore.Snapshot, note: String?) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Text(name)
-                    .font(.system(size: Theme.footnote, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                if let chip {
-                    Text(chip)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Theme.surfaceHover))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 2)
-                if let note {
-                    Text(note)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(Theme.tertiary)
-                        .lineLimit(1)
-                }
-            }
+            header(name: name, chip: chip, note: note)
 
             if snapshot.session == nil, snapshot.week == nil, snapshot.balance == nil {
                 Text(snapshot.failure ?? localized("No data yet"))
@@ -69,7 +122,9 @@ struct LimitsPane: View {
                     row(label: localized("Week"), window: week.current(at: limits.now))
                 }
                 if let balance = snapshot.balance {
-                    balanceRow(balance, renews: snapshot.renews)
+                    // A failure takes the renewal's line: the panel is cut
+                    // to this height and has no room for both.
+                    balanceRow(balance, renews: snapshot.failure == nil ? snapshot.renews : nil)
                 }
                 if let failure = snapshot.failure {
                     Text(failure)
@@ -79,25 +134,33 @@ struct LimitsPane: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Theme.surface)
-        )
+        .modifier(CardSurface(fillsHeight: true))
     }
 
-    /// `5 h  ━━━━━──  53%  2 h 57 m`: one line, bar in the middle.
+    /// Name, reset and percentage on one line, the bar across the whole card
+    /// under them: squeezed between the three, in a card a third of the panel
+    /// wide, the bar was a dash.
     private func row(label: String, window: LimitsStore.Window) -> some View {
         let remaining = window.remainingPercent
         let low = remaining <= 10
         let tint = low ? Color.orange : Color.white.opacity(0.9)
-        return HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(Theme.tertiary)
-                .frame(width: 26, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(label)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Theme.tertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(shortReset(window.resetsAt))
+                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.tertiary)
+                    .lineLimit(1)
+                Text("\(remaining)%")
+                    .font(.system(size: Theme.footnote, weight: .semibold).monospacedDigit())
+                    .rollingNumber(remaining)
+                    .foregroundStyle(low ? Color.orange : .white)
+                    .frame(width: 34, alignment: .trailing)
+            }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.surfaceHover)
@@ -106,16 +169,6 @@ struct LimitsPane: View {
                 }
             }
             .frame(height: 3)
-            Text("\(remaining)%")
-                .font(.system(size: Theme.footnote, weight: .semibold).monospacedDigit())
-                .rollingNumber(remaining)
-                .foregroundStyle(low ? Color.orange : .white)
-                .frame(width: 34, alignment: .trailing)
-            Text(shortReset(window.resetsAt))
-                .font(.system(size: 9, weight: .medium).monospacedDigit())
-                .foregroundStyle(Theme.tertiary)
-                .lineLimit(1)
-                .frame(width: 46, alignment: .trailing)
         }
     }
 
@@ -163,5 +216,20 @@ struct LimitsPane: View {
         let hours = minutes / 60
         if hours < 24 { return localized("%d h ago", hours) }
         return localized("%d d ago", hours / 24)
+    }
+}
+
+private struct CardSurface: ViewModifier {
+    var fillsHeight = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Theme.surface)
+            )
     }
 }

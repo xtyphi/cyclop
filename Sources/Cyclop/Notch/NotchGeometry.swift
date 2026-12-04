@@ -53,6 +53,12 @@ struct NotchGeometry {
         CGSize(width: expandedSize.width, height: notchSize.height + 2 + 112 + 12 + 26 + Self.bodyBottomPadding)
     }
 
+    /// Body for the limits: the row of three subscriptions and the Antigravity
+    /// band under it, cut to their height. 228 is what the two take together.
+    var limitsExpandedSize: CGSize {
+        CGSize(width: expandedSize.width, height: notchSize.height + 2 + 228 + Self.bodyBottomPadding)
+    }
+
     /// Body for the clipboard history: 40 % of the screen down — a third
     /// first, then a fifth more on request — so a week of copies shows a
     /// dozen lines at a time. Same width as the rest, for the same reason as

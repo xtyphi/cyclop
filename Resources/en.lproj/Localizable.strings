@@ -191,3 +191,6 @@
 "Command Code is not installed" = "Command Code is not installed";
 "Sign in again: run cmd login" = "Sign in again: run cmd login";
 "Command Code did not answer" = "Command Code did not answer";
+"Antigravity CLI not found" = "Antigravity CLI not found";
+"Antigravity did not answer, check agy in Terminal" = "Antigravity did not answer, check agy in Terminal";
+"Update Antigravity CLI: run agy update" = "Update Antigravity CLI: run agy update";
