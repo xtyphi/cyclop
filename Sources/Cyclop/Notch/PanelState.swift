@@ -96,8 +96,8 @@ final class PanelState: ObservableObject {
     }
 
     var leftButtons: [Button] { [.sections] + tabs([.focus]) }
-    var rightButtons: [Button] { tabs([.settings, .shelf, .limits]) }
-    var bottomButtons: [Button] { tabs([.media]) }
+    var rightButtons: [Button] { tabs([.settings, .shelf]) }
+    var bottomButtons: [Button] { tabs([.media, .limits]) }
 
     private func tabs(_ list: [NotchViewModel.Tab]) -> [Button] {
         list.filter(vm.isVisible).map { .tab($0) }
