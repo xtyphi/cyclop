@@ -47,6 +47,11 @@ final class PointerWatcher {
     var onInteractiveChange: ((Bool) -> Void)?
 
     private(set) var isInside = false
+    /// Where the panel stood before it was re-cut from under the pointer. A tab
+    /// shorter than the last one pulls the bottom buttons up, away from the
+    /// click that chose it, so that spot goes on counting as the panel until
+    /// the pointer is back on the panel as it is now, or leaves the old one too.
+    private var formerRect: CGRect?
     private var timer: Timer?
     private var awaitingSince: Date?
     private var wasInteractive: Bool?
@@ -63,6 +68,7 @@ final class PointerWatcher {
         timer = nil
         awaitingSince = nil
         isSuppressed = false
+        formerRect = nil
         // The last sent interactivity dies with the panel it was sent to. The
         // watcher outlives a rebuild, and a fresh panel starts click-through;
         // holding on to the old "already interactive" would swallow the first
@@ -122,6 +128,20 @@ final class PointerWatcher {
     func setInside(_ value: Bool) {
         awaitingSince = nil
         isInside = value
+        if !value { formerRect = nil }
+    }
+
+    /// Moves the closing rect of a panel that is already open.
+    func recut(closeRect new: CGRect) {
+        let old = formerRect.map { $0.union(closeRect) } ?? closeRect
+        closeRect = new
+        let point = NSEvent.mouseLocation
+        formerRect = isInside && old.contains(point) && !new.contains(point) ? old : nil
+    }
+
+    /// Whether a point still counts as on the open panel.
+    func isOnPanel(_ point: CGPoint) -> Bool {
+        closeRect.contains(point) || formerRect?.contains(point) == true
     }
 
     /// Stop treating the pointer as a request to open until it has left.
@@ -134,6 +154,7 @@ final class PointerWatcher {
     func suppressUntilExit() {
         awaitingSince = nil
         isInside = false
+        formerRect = nil
         isSuppressed = true
     }
 
@@ -149,7 +170,10 @@ final class PointerWatcher {
             onInteractiveChange?(interactive)
         }
 
-        var inside = (isInside ? closeRect : openRect).contains(point)
+        if let former = formerRect, closeRect.contains(point) || !former.contains(point) {
+            formerRect = nil
+        }
+        var inside = isInside ? isOnPanel(point) : openRect.contains(point)
 
         // Held down until the pointer is genuinely away, and then forgotten:
         // the next arrival is a new hover like any other. Away is measured

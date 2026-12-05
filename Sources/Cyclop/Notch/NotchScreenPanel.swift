@@ -537,7 +537,7 @@ final class NotchScreenPanel {
             // Resync either way. A pointer that is still on the panel has to be
             // recorded as inside, or hover tracking stays convinced it left and
             // the panel hangs open until the notch is touched again.
-            let away = !openHoverRect.contains(NSEvent.mouseLocation)
+            let away = !pointer.isOnPanel(NSEvent.mouseLocation)
             pointer.setInside(!away)
             if away, !holdsOpen { setOpen(false) }
         }
@@ -547,7 +547,7 @@ final class NotchScreenPanel {
     private func refreshOpenRects() {
         guard state.isOpen else { return }
         applyActiveRect(open: true)
-        pointer.closeRect = openHoverRect
+        pointer.recut(closeRect: openHoverRect)
     }
 
     /// The round buttons around the open body, in window coordinates.
