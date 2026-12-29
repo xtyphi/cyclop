@@ -71,10 +71,14 @@ final class LimitsStore: ObservableObject {
     private var timer: Timer?
     private var codexProcess: Process?
     private var codexBuffer = Data()
-    private var codexFetchedAt: Date?
+    private var codexNextAttempt = Date.distantPast
+    private var codexBackoff: TimeInterval = 0
     private var commandCodeLoading = false
-    private var commandCodeFetchedAt: Date?
+    private var commandCodeNextAttempt = Date.distantPast
+    private var commandCodeBackoff: TimeInterval = 0
     private var antigravityNextAttempt = Date.distantPast
+    private var antigravityBackoff: TimeInterval = 0
+    private var antigravityOutdated = false
 
     /// The two Claude sources, kept apart and combined into `claude`.
     private var claudeFromAPI = Snapshot()
@@ -82,13 +86,16 @@ final class LimitsStore: ObservableObject {
     private var claudeLoading = false
     private var claudeNextAttempt = Date.distantPast
     private var claudeBackoff: TimeInterval = 0
+    private var claudeRateLimitedUntil = Date.distantPast
 
     private let refreshInterval: TimeInterval = 60
     private let claudeInterval: TimeInterval = 5 * 60
     private let antigravityInterval: TimeInterval = 5 * 60
-    /// After a failure the next try is far off: a signed-out CLI must not be
-    /// started again every few minutes.
-    private let antigravityRetry: TimeInterval = 30 * 60
+    /// Minimum cooldown before retrying a transient failure when the user
+    /// reopens the tab, so a quick hover-out/hover-in after VPN/network
+    /// recovery refreshes immediately without hammering on every frame.
+    private let failureReopenCooldown: TimeInterval = 10
+    private var lastFailureAt: [String: Date] = [:]
     private let codexTimeout: Duration = .seconds(20)
 
     private let session: URLSession = {
@@ -115,7 +122,7 @@ final class LimitsStore: ObservableObject {
         timer?.invalidate()
         timer = nil
         guard active else { return }
-        refresh()
+        refresh(reopened: true)
         let timer = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh(force: true) }
         }
@@ -123,14 +130,45 @@ final class LimitsStore: ObservableObject {
         self.timer = timer
     }
 
-    func refresh(force: Bool = false) {
+    /// Manual retry triggered from the UI: clears transient backoffs and
+    /// re-queries every provider that is not rate-limited or outdated.
+    func retryNow() {
+        now = Date()
+        if now >= claudeRateLimitedUntil {
+            claudeNextAttempt = .distantPast
+            claudeBackoff = 0
+        }
+        codexNextAttempt = .distantPast
+        codexBackoff = 0
+        commandCodeNextAttempt = .distantPast
+        commandCodeBackoff = 0
+        if !antigravityOutdated {
+            antigravityNextAttempt = .distantPast
+            antigravityBackoff = 0
+        }
+        lastFailureAt.removeAll()
+        refresh(force: true)
+    }
+
+    private func canRetryFailed(_ key: String) -> Bool {
+        guard let failedAt = lastFailureAt[key] else { return false }
+        return now.timeIntervalSince(failedAt) >= failureReopenCooldown
+    }
+
+    func refresh(force: Bool = false, reopened: Bool = false) {
         now = Date()
         readClaudeFile()
-        if now >= claudeNextAttempt { fetchClaude() }
-        let stale = codexFetchedAt.map { now.timeIntervalSince($0) >= refreshInterval - 1 } ?? true
-        if force || stale { fetchCodex() }
-        if commandCodeFetchedAt.map({ now.timeIntervalSince($0) >= claudeInterval }) ?? true { fetchCommandCode() }
-        if now >= antigravityNextAttempt { fetchAntigravity() }
+        let retryClaude = reopened && claudeFromAPI.failure != nil && now >= claudeRateLimitedUntil && canRetryFailed("claude")
+        if now >= claudeNextAttempt || retryClaude { fetchClaude() }
+
+        let retryCodex = reopened && codex.failure != nil && canRetryFailed("codex")
+        if force || now >= codexNextAttempt || retryCodex { fetchCodex() }
+
+        let retryCC = reopened && commandCode.failure != nil && canRetryFailed("commandCode")
+        if now >= commandCodeNextAttempt || retryCC { fetchCommandCode() }
+
+        let retryAG = reopened && antigravity.failure != nil && !antigravityOutdated && canRetryFailed("antigravity")
+        if now >= antigravityNextAttempt || retryAG { fetchAntigravity() }
     }
 
     // MARK: - Claude
@@ -203,20 +241,29 @@ final class LimitsStore: ObservableObject {
             if let snapshot = Self.parseClaudeUsage(data) {
                 claudeFromAPI = snapshot
                 claudeBackoff = 0
+                claudeRateLimitedUntil = .distantPast
+                lastFailureAt["claude"] = nil
             } else {
                 claudeFromAPI.failure = localized("Unexpected answer from Claude")
+                lastFailureAt["claude"] = Date()
             }
         case .signedOut:
             claudeFromAPI.failure = localized("Open Claude Code to renew sign-in")
+            lastFailureAt["claude"] = Date()
         case .loggedOut:
             claudeFromAPI.failure = localized("Sign in again: run claude in Terminal, then /login")
+            lastFailureAt["claude"] = Date()
         case .rateLimited(let retryAfter):
             claudeBackoff = min(max(claudeBackoff * 2, claudeInterval), 30 * 60)
             let wait = max(retryAfter ?? 0, claudeBackoff)
-            claudeNextAttempt = Date().addingTimeInterval(wait)
+            claudeRateLimitedUntil = Date().addingTimeInterval(wait)
+            claudeNextAttempt = claudeRateLimitedUntil
             claudeFromAPI.failure = localized("Claude asked to wait, retrying later")
         case .failed:
+            claudeBackoff = min(max(claudeBackoff * 2, 30), claudeInterval)
+            claudeNextAttempt = Date().addingTimeInterval(claudeBackoff)
             claudeFromAPI.failure = localized("Claude did not answer")
+            lastFailureAt["claude"] = Date()
         }
         publishClaude()
     }
@@ -357,18 +404,29 @@ final class LimitsStore: ObservableObject {
         let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".commandcode/auth.json")
         guard FileManager.default.fileExists(atPath: file.path) else {
             commandCode = Snapshot(failure: localized("Command Code is not installed"))
-            commandCodeFetchedAt = Date()
+            commandCodeNextAttempt = Date().addingTimeInterval(claudeInterval)
+            lastFailureAt["commandCode"] = nil
             return
         }
         commandCodeLoading = true
-        commandCodeFetchedAt = Date()
+        commandCodeNextAttempt = Date().addingTimeInterval(claudeInterval)
         Task { [session] in
             let snapshot = await Self.requestCommandCode(session: session, file: file)
             self.commandCodeLoading = false
             // A failure keeps the last good numbers and only adds the message.
-            if let failure = snapshot.failure, self.commandCode.updatedAt != nil {
-                self.commandCode.failure = failure
+            if let failure = snapshot.failure {
+                self.commandCodeBackoff = min(max(self.commandCodeBackoff * 2, 30), self.claudeInterval)
+                self.commandCodeNextAttempt = Date().addingTimeInterval(self.commandCodeBackoff)
+                self.lastFailureAt["commandCode"] = Date()
+                if self.commandCode.updatedAt != nil {
+                    self.commandCode.failure = failure
+                } else {
+                    self.commandCode = snapshot
+                }
             } else {
+                self.commandCodeBackoff = 0
+                self.commandCodeNextAttempt = Date().addingTimeInterval(self.claudeInterval)
+                self.lastFailureAt["commandCode"] = nil
                 self.commandCode = snapshot
             }
         }
@@ -480,8 +538,12 @@ final class LimitsStore: ObservableObject {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             // The last good numbers stay; only the message is added.
+            // Transient network/VPN blips recover quickly with progressive backoff
+            // instead of locking out for 30 minutes on the first hiccup.
             antigravity.failure = localized("Antigravity did not answer, check agy in Terminal")
-            antigravityNextAttempt = Date().addingTimeInterval(antigravityRetry)
+            antigravityBackoff = min(max(antigravityBackoff * 2, 60), 15 * 60)
+            antigravityNextAttempt = Date().addingTimeInterval(antigravityBackoff)
+            lastFailureAt["antigravity"] = Date()
             return
         }
         guard let pools = Self.parseAntigravity(root) else {
@@ -489,9 +551,14 @@ final class LimitsStore: ObservableObject {
             // "/usage" for a prompt. Asking again would spend quota, so not
             // until Cyclop is restarted.
             antigravity.failure = localized("Update Antigravity CLI: run agy update")
+            antigravityOutdated = true
             antigravityNextAttempt = .distantFuture
+            lastFailureAt["antigravity"] = nil
             return
         }
+        antigravityBackoff = 0
+        antigravityNextAttempt = Date().addingTimeInterval(antigravityInterval)
+        lastFailureAt["antigravity"] = nil
         antigravity = pools
     }
 
@@ -682,7 +749,9 @@ final class LimitsStore: ObservableObject {
                 plan: Self.planName(limits["planType"] as? String),
                 updatedAt: Date()
             )
-            codexFetchedAt = Date()
+            codexBackoff = 0
+            codexNextAttempt = Date().addingTimeInterval(refreshInterval)
+            lastFailureAt["codex"] = nil
             finishCodex(nil)
             return
         }
@@ -698,7 +767,9 @@ final class LimitsStore: ObservableObject {
         isLoadingCodex = false
         if let failure {
             codex.failure = failure
-            codexFetchedAt = Date()
+            codexBackoff = min(max(codexBackoff * 2, 15), refreshInterval)
+            codexNextAttempt = Date().addingTimeInterval(codexBackoff)
+            lastFailureAt["codex"] = Date()
         }
     }
 }

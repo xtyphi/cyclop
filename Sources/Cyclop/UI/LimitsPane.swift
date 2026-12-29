@@ -48,7 +48,7 @@ struct LimitsPane: View {
         let note = pools.updatedAt.map { pools.failure ?? updatedPhrase($0) }
             ?? (limits.isLoadingAntigravity ? localized("Loading…") : nil)
         return VStack(alignment: .leading, spacing: 7) {
-            header(name: "Antigravity", chip: nil, note: note)
+            header(name: "Antigravity", chip: nil, note: note, retryable: pools.failure != nil && !limits.isLoadingAntigravity)
             if pools.updatedAt == nil {
                 Text(pools.failure ?? localized("No data yet"))
                     .font(.system(size: Theme.caption))
@@ -80,7 +80,7 @@ struct LimitsPane: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func header(name: String, chip: String?, note: String?) -> some View {
+    private func header(name: String, chip: String?, note: String?, retryable: Bool = false) -> some View {
         HStack(spacing: 6) {
             Text(name)
                 .font(.system(size: Theme.footnote, weight: .semibold))
@@ -97,10 +97,25 @@ struct LimitsPane: View {
             }
             Spacer(minLength: 2)
             if let note {
-                Text(note)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(Theme.tertiary)
-                    .lineLimit(1)
+                if retryable {
+                    Button(action: { limits.retryNow() }) {
+                        HStack(spacing: 4) {
+                            Text(note)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(Theme.tertiary)
+                                .lineLimit(1)
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(Theme.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(note)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(Theme.tertiary)
+                        .lineLimit(1)
+                }
             }
         }
     }
@@ -127,10 +142,18 @@ struct LimitsPane: View {
                     balanceRow(balance, renews: snapshot.failure == nil ? snapshot.renews : nil)
                 }
                 if let failure = snapshot.failure {
-                    Text(failure)
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.tertiary)
-                        .lineLimit(1)
+                    Button(action: { limits.retryNow() }) {
+                        HStack(spacing: 4) {
+                            Text(failure)
+                                .font(.system(size: 9))
+                                .foregroundStyle(Theme.tertiary)
+                                .lineLimit(1)
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Theme.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }

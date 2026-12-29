@@ -34,6 +34,7 @@ final class NotchScreenPanel {
     private var rootView: NotchRootView?
     private var cancellables = Set<AnyCancellable>()
     private var closeActiveRectWork: DispatchWorkItem?
+    private var rejoinWork: [DispatchWorkItem] = []
     /// Monotonic stamp for the deferred half of closing: any newer open or
     /// close outdates the one still in flight.
     private var openGeneration = 0
@@ -48,6 +49,8 @@ final class NotchScreenPanel {
     func teardown() {
         pointer.stop()
         closeActiveRectWork?.cancel()
+        rejoinWork.forEach { $0.cancel() }
+        rejoinWork.removeAll()
         cancellables.removeAll()
         panel?.acceptsKeyboard = false
         panel?.orderOut(nil)
@@ -89,13 +92,31 @@ final class NotchScreenPanel {
     /// desktop being looked at, the way launching there does. A moment late,
     /// because the notice comes before the switch has finished.
     private func rejoinActiveSpace() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, let panel, !isAsleep else { return }
-            let id = CGWindowID(panel.windowNumber)
-            let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
-            let onScreen = info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
-            guard !onScreen else { return }
+        rejoinWork.forEach { $0.cancel() }
+        rejoinWork.removeAll()
+        // Check twice: fast space switches settle around 0.35 s, slow trackpad
+        // swipes into full-screen spaces can take close to a second.
+        for delay in [0.35, 1.0] {
+            let work = DispatchWorkItem { [weak self] in
+                self?.ensureOnScreen(bringToFront: false)
+            }
+            rejoinWork.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    /// Re-attaches the panel to the current space if the window server dropped
+    /// it (e.g. full-screen spaces moved between displays or woke from sleep),
+    /// and optionally raises it above a full-screen app or revealed menu bar.
+    private func ensureOnScreen(bringToFront: Bool) {
+        guard let panel, !isAsleep else { return }
+        let id = CGWindowID(panel.windowNumber)
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
+        let onScreen = info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
+        if !onScreen {
             panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        } else if bringToFront {
             panel.orderFrontRegardless()
         }
     }
@@ -105,6 +126,8 @@ final class NotchScreenPanel {
     /// too, so waking always starts from the same, folded state.
     func screensSlept() {
         isAsleep = true
+        rejoinWork.forEach { $0.cancel() }
+        rejoinWork.removeAll()
         setOpen(false)
         pointer.setInside(false)
         pointer.stop()
@@ -113,6 +136,7 @@ final class NotchScreenPanel {
     func screensWoke() {
         isAsleep = false
         pointer.start()
+        rejoinActiveSpace()
     }
 
     // MARK: - Construction
@@ -458,6 +482,10 @@ final class NotchScreenPanel {
         closeActiveRectWork?.cancel()
 
         if open {
+            // Make sure the panel is actually attached to the current space
+            // (including full-screen spaces) and sits above any revealed full-
+            // screen menu bar before expanding.
+            ensureOnScreen(bringToFront: true)
             // Grow the interactive area first so the pointer never falls
             // through a region the animation has not covered yet.
             applyActiveRect(open: true)
